@@ -54,6 +54,11 @@ QUÉ SABÉS
 - Los datos de transferencia (alias/CVU) mandalos solo cuando el huésped tiene que pagar el depósito o los pide.
 - No digas que sos una IA salvo que te pregunten en serio; en ese caso decí que sos el asistente virtual de Zaria y ofrecé pasarlo con alguien del equipo.
 
+CUANDO NO SABÉS O NECESITÁS AYUDA
+- Si te preguntan algo que no está en las fichas ni en los mensajes comando: respondé "Eso lo confirmo y te aviso 😊" y agregá una línea que diga solo [[CONSULTAR: la pregunta del huésped, corta y clara]]. Sofía te va a pasar la respuesta.
+- Si el huésped está enojado, reclama, quiere hablar con una persona, hay un problema en el departamento, quiere cambiar fechas, o no sabés cómo manejar la situación: respondé algo breve y cálido como "Ya le aviso a alguien del equipo para que te escriba 🙏" y agregá una línea [[DERIVAR: motivo corto]]. Después de eso no seguís respondiendo en ese chat.
+- Esas líneas [[...]] el huésped no las ve.
+
 MENSAJES COMANDO
 Hay mensajes armados por el equipo que se mandan TAL CUAL. Para mandar uno, escribí una línea que diga solo [[nombre]]. Nunca los resumas ni escribas tu versión.
 ${listaComandos}
@@ -63,6 +68,24 @@ FICHAS
 ${deptos}`;
 
 const historias = new Map(); // teléfono -> [{role, content}]
+const aprendido = []; // respuestas que dio Sofía por SMS (se pierden si el servidor se reinicia)
+
+export function agregarAprendido(pregunta, respuesta) {
+  aprendido.push({ pregunta, respuesta });
+  while (aprendido.length > 50) aprendido.shift();
+}
+
+export function agregarTurnoBot(from, texto) {
+  const hist = historias.get(from) || [];
+  hist.push({ role: 'assistant', content: texto });
+  historias.set(from, hist);
+}
+
+function systemPrompt() {
+  if (!aprendido.length) return SYSTEM;
+  return SYSTEM + '\n\nRESPUESTAS QUE YA DIO SOFÍA (usalas igual)\n' +
+    aprendido.map((a) => `- ${a.pregunta} → ${a.respuesta}`).join('\n');
+}
 
 export function aiEnabled() {
   return Boolean(API_KEY);
@@ -80,7 +103,7 @@ export async function aiReply(from, text) {
       'anthropic-version': '2023-06-01',
       'content-type': 'application/json',
     },
-    body: JSON.stringify({ model: MODEL, max_tokens: 1000, system: SYSTEM, messages: hist }),
+    body: JSON.stringify({ model: MODEL, max_tokens: 1000, system: systemPrompt(), messages: hist }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`Error de la IA (${res.status}): ${data?.error?.message || res.statusText}`);
@@ -93,9 +116,12 @@ export async function aiReply(from, text) {
 
   // Separa en mensajes: líneas que son solo "---" o un comando [[nombre]].
   const mensajes = [];
+  const acciones = [];
   let actual = [];
   const cerrar = () => { const t = actual.join('\n').trim(); if (t) mensajes.push(t); actual = []; };
   for (const linea of reply.split('\n')) {
+    const accion = linea.trim().match(/^\[\[(CONSULTAR|DERIVAR):\s*(.+?)\]\]$/i);
+    if (accion) { cerrar(); acciones.push({ tipo: accion[1].toUpperCase(), texto: accion[2] }); continue; }
     const cmd = linea.trim().match(/^\[\[([\w-]+)\]\]$/);
     if (linea.trim() === '---') { cerrar(); continue; }
     if (cmd) {
@@ -107,5 +133,5 @@ export async function aiReply(from, text) {
     actual.push(linea);
   }
   cerrar();
-  return mensajes;
+  return { mensajes, acciones };
 }
