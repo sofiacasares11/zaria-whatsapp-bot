@@ -2,7 +2,7 @@
 import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
-import { sendText, sendButtons, markAsRead } from './whatsapp.js';
+import { sendText, markAsRead } from './whatsapp.js';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -76,43 +76,40 @@ app.post('/webhook', async (req, res) => {
   }
 });
 
-// 3) Lógica del bot. Por ahora: respuestas simples para probar que todo funciona.
+// 3) Lógica del bot. Por ahora: respuestas simples, cortas y en tono humano.
+//    Sin botones ni menús: tiene que parecer una persona escribiendo.
 //    Acá es donde después se conecta la IA, Minihotel y la planilla.
+const pausa = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function handleMessage({ from, name, msg }) {
-  const saludo = name ? `¡Hola, ${name}!` : '¡Hola!';
+  const nombre = (name || '').trim().split(/\s+/)[0] || '';
+  const hola = nombre ? `¡Hola ${nombre}!` : '¡Hola!';
 
   if (msg.type === 'text') {
     const text = msg.text.body.trim();
     console.log(`Mensaje de ${from}: ${text}`);
 
-    if (/reserv/i.test(text)) {
-      return sendButtons(from, `${saludo} 😊 ¿Ya tenés una reserva con nosotros?`, [
-        { id: 'tengo_reserva', title: 'Sí, ya reservé' },
-        { id: 'quiero_reservar', title: 'Quiero reservar' },
-      ]);
+    if (/reserv|disponib|fecha|lugar|libre/i.test(text)) {
+      return sendText(from, `${hola} Dale, ¿para qué fechas y cuántas personas?`);
     }
-    return sendText(
-      from,
-      `${saludo} Gracias por escribir a Zaria Rentals 😊 Para ayudarte, contanos tu nombre y tu número de reserva, o escribí "reservar" si querés consultar disponibilidad.`
-    );
-  }
-
-  if (msg.type === 'interactive' && msg.interactive?.type === 'button_reply') {
-    const id = msg.interactive.button_reply.id;
-    if (id === 'tengo_reserva') {
-      return sendText(from, '¡Genial! Pasanos tu nombre completo y el número de reserva de Booking, así la buscamos.');
+    if (/^(hola|buen[oa]s|hey|holi)/i.test(text)) {
+      await sendText(from, `${hola} ¿Cómo estás?`);
+      await pausa(1500);
+      return sendText(from, 'Contame, ¿ya tenés una reserva o querés consultar disponibilidad?');
     }
-    if (id === 'quiero_reservar') {
-      return sendText(from, 'Podés ver la disponibilidad y reservar directo acá: https://zariarentals.com/reservar');
-    }
+    return sendText(from, 'Perfecto, ya lo veo y te escribo 😊');
   }
 
   if (msg.type === 'image' || msg.type === 'document') {
     console.log(`Archivo recibido de ${from}: ${msg[msg.type].id}`);
-    return sendText(from, '¡Recibido! Lo estamos revisando y te confirmamos a la brevedad. 🙌');
+    return sendText(from, '¡Recibido! Lo reviso y te confirmo 🙌');
   }
 
-  return sendText(from, `${saludo} Por ahora solo puedo leer mensajes de texto, imágenes y documentos.`);
+  if (msg.type === 'audio') {
+    return sendText(from, 'Ahora no puedo escuchar audios, ¿me lo escribís? 🙏');
+  }
+
+  return sendText(from, `${hola} ¿En qué te puedo ayudar?`);
 }
 
 app.listen(PORT, () => console.log(`Servidor escuchando en el puerto ${PORT}`));

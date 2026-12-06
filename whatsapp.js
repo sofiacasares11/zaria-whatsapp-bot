@@ -72,7 +72,7 @@ export function sendText(to, text) {
     recipient_type: 'individual',
     to,
     type: 'text',
-    text: { preview_url: true, body: text },
+    text: { preview_url: false, body: text },
   });
 }
 
