@@ -3,7 +3,8 @@ import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
 import { sendText, markAsRead, downloadMedia } from './whatsapp.js';
-import { aiEnabled, aiReply, agregarAprendido, agregarTurnoBot } from './ai.js';
+import { aiEnabled, aiReply, agregarAprendido, agregarTurnoBot, titularDe } from './ai.js';
+import { analizarDocumento } from './documentos.js';
 import { enviarSmsAdmin, esAdmin, esDeTwilio } from './sms.js';
 import { probarSandbox } from './minihotel.js';
 
@@ -23,6 +24,11 @@ let proximoId = 1;
 const ultimos4 = (n) => String(n).slice(-4);
 
 // Página simple para comprobar que el servidor está vivo.
+// Mantener el servidor despierto: el plan gratis de Render se duerme a los 15 min sin visitas
+// y el primer mensaje tarda ~1 minuto. Se visita a sí mismo cada 10 minutos.
+const URL_PUBLICA = process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL;
+if (URL_PUBLICA) setInterval(() => fetch(URL_PUBLICA).catch(() => {}), 10 * 60 * 1000);
+
 app.get('/', (_req, res) => res.send('Bot de WhatsApp de Zaria Rentals funcionando ✅'));
 
 // Prueba temporal contra el sandbox público de Minihotel (datos de prueba, no reales).
@@ -117,6 +123,45 @@ async function procesarAcciones(from, name, acciones) {
         }
 }
 
+// Una cola por chat: los mensajes de un mismo huésped se procesan de a uno, en orden.
+const colas = new Map();
+function enCola(from, tarea) {
+  const previa = colas.get(from) || Promise.resolve();
+  const nueva = previa.then(tarea).catch((e) => console.error(e.message));
+  colas.set(from, nueva);
+  nueva.finally(() => { if (colas.get(from) === nueva) colas.delete(from); });
+  return nueva;
+}
+
+async function responderIA(from, name, contenido) {
+  try {
+    const { mensajes, acciones } = await aiReply(from, contenido);
+    for (let i = 0; i < mensajes.length; i++) {
+      if (i > 0) await pausa(1500);
+      await sendText(from, mensajes[i]);
+    }
+    await procesarAcciones(from, name, acciones);
+  } catch (err) {
+    console.error(err.message);
+    await sendText(from, 'Dame un minutito y te respondo 🙏');
+    await enviarSmsAdmin(`Zaria Bot ⚠️ El bot falló respondiendo a ${name || 'huésped'} (+${from}). Escribile vos. (${err.message.slice(0, 80)})`).catch(() => {});
+  }
+}
+
+const ESPERA_MS = Number(process.env.ESPERA_MENSAJES_MS || 7000);
+const buffers = new Map(); // teléfono -> { textos, timer }
+function juntarTexto(from, name, text) {
+  const b = buffers.get(from) || { textos: [] };
+  b.textos.push(text);
+  clearTimeout(b.timer);
+  b.timer = setTimeout(() => {
+    buffers.delete(from);
+    if ((modoHumano.get(from) || 0) > Date.now()) return;
+    enCola(from, () => responderIA(from, name, b.textos.join('\n')));
+  }, ESPERA_MS);
+  buffers.set(from, b);
+}
+
 async function handleMessage({ from, name, msg }) {
   const nombre = (name || '').trim().split(/\s+/)[0] || '';
   const hola = nombre ? `¡Hola ${nombre}!` : '¡Hola!';
@@ -131,18 +176,8 @@ async function handleMessage({ from, name, msg }) {
     }
 
     if (aiEnabled()) {
-      try {
-        const { mensajes, acciones } = await aiReply(from, text);
-        for (let i = 0; i < mensajes.length; i++) {
-          if (i > 0) await pausa(1500);
-          await sendText(from, mensajes[i]);
-        }
-        await procesarAcciones(from, name, acciones);
-        return;
-      } catch (err) {
-        console.error(err.message);
-        return sendText(from, 'Dame un minutito y te respondo 🙏');
-      }
+      // Junta los mensajes seguidos (la gente manda 3 o 4 de una) y responde una sola vez.
+      return juntarTexto(from, name, text);
     }
 
     if (/reserv|disponib|fecha|lugar|libre/i.test(text)) {
@@ -159,29 +194,29 @@ async function handleMessage({ from, name, msg }) {
   if ((msg.type === 'image' || msg.type === 'document') && aiEnabled() && !((modoHumano.get(from) || 0) > Date.now())) {
     const media = msg[msg.type];
     console.log(`Archivo recibido de ${from}: ${media.mime_type}`);
-    try {
-      const { buffer, mimeType } = await downloadMedia(media.id);
-      const tipo = (mimeType || media.mime_type || '').split(';')[0];
-      const data = buffer.toString('base64');
-      let bloque;
-      if (/^image\/(jpeg|png|gif|webp)$/.test(tipo) && buffer.length < 5_000_000) {
-        bloque = { type: 'image', source: { type: 'base64', media_type: tipo, data } };
-      } else if (tipo === 'application/pdf' && buffer.length < 20_000_000) {
-        bloque = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } };
-      }
-      if (bloque) {
-        const texto = media.caption ? `El huésped mandó este archivo con el texto: "${media.caption}"` : 'El huésped mandó este archivo.';
-        const { mensajes, acciones } = await aiReply(from, [bloque, { type: 'text', text: texto }]);
-        for (let i = 0; i < mensajes.length; i++) {
-          if (i > 0) await pausa(1500);
-          await sendText(from, mensajes[i]);
+    return enCola(from, async () => {
+      try {
+        const { buffer, mimeType } = await downloadMedia(media.id);
+        const tipo = (mimeType || media.mime_type || '').split(';')[0];
+        const data = buffer.toString('base64');
+        let bloque;
+        if (/^image\/(jpeg|png|gif|webp)$/.test(tipo) && buffer.length < 5_000_000) {
+          bloque = { type: 'image', source: { type: 'base64', media_type: tipo, data } };
+        } else if (tipo === 'application/pdf' && buffer.length < 20_000_000) {
+          bloque = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } };
         }
-        await procesarAcciones(from, name, acciones);
-        return;
+        if (!bloque) return sendText(from, '¡Recibido! ¿Me lo mandás como foto o PDF así lo puedo ver? 🙏');
+        const { titular, fuente } = titularDe(from);
+        const analisis = await analizarDocumento(bloque, { from, titular, titularFuente: fuente });
+        const texto = `[SISTEMA — análisis del archivo que mandó el huésped, él no lo ve]\n${analisis}` +
+          (media.caption ? `\nEl huésped escribió junto al archivo: "${media.caption}"` : '');
+        await responderIA(from, name, texto);
+      } catch (err) {
+        console.error('No pude leer el archivo:', err.message);
+        await sendText(from, '¡Recibido! Lo reviso y te confirmo 🙌');
+        await enviarSmsAdmin(`Zaria Bot ⚠️ No pude leer un archivo de ${name || 'huésped'} (+${from}). Revisalo vos.`).catch(() => {});
       }
-    } catch (err) {
-      console.error('No pude leer el archivo:', err.message);
-    }
+    });
   }
 
   if (msg.type === 'image' || msg.type === 'document') {

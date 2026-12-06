@@ -1,11 +1,24 @@
 // Consulta de reservas en Minihotel (GetReservationKey). Solo lectura.
+import { fetch as proxyFetch, ProxyAgent } from 'undici';
+
+// MINIHOTEL_MODO=sandbox -> usa el entorno de pruebas público de Minihotel (datos falsos), para probar por WhatsApp.
+const MODO_SANDBOX = String(process.env.MINIHOTEL_MODO || '').toLowerCase() === 'sandbox';
 const USER = process.env.MINIHOTEL_USER;
 const PASS = process.env.MINIHOTEL_PASS;
 const HOTEL = process.env.MINIHOTEL_HOTEL_ID;
-const URL_API = process.env.MINIHOTEL_URL || 'https://sandbox.minihotel.cloud/api/Agents/Sci/Reservation/GetReservationKey';
+const URL_API = process.env.MINIHOTEL_URL || 'https://api2.minihotel.cloud/api/Agents/Sci/Reservation/GetReservationKey';
+
+// IP fija: si está QUOTAGUARDSTATIC_URL (lo da QuotaGuard), las consultas a Minihotel salen por ese proxy.
+const PROXY_URL = process.env.QUOTAGUARDSTATIC_URL || process.env.STATIC_IP_PROXY_URL;
+let dispatcher;
+if (PROXY_URL) {
+  const u = new URL(PROXY_URL);
+  const token = u.username ? 'Basic ' + Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString('base64') : undefined;
+  dispatcher = new ProxyAgent({ uri: `${u.protocol}//${u.host}`, token });
+}
 
 export function minihotelEnabled() {
-  return Boolean(USER && PASS && HOTEL);
+  return MODO_SANDBOX || Boolean(USER && PASS && HOTEL);
 }
 
 const esc = (v) => String(v ?? '').replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
@@ -13,7 +26,7 @@ const attr = (tag, name) => (tag.match(new RegExp(`\\b${name}="([^"]*)"`, 'i')) 
 
 // Credenciales públicas del sandbox, publicadas en la documentación de Minihotel (datos de prueba).
 const SANDBOX = { user: 'Test', pass: '3657488', hotel: 'sandbox', url: 'https://sandbox.minihotel.cloud/api/Agents/Sci/Reservation/GetReservationKey' };
-let cfg = { user: USER, pass: PASS, hotel: HOTEL, url: URL_API };
+let cfg = MODO_SANDBOX ? SANDBOX : { user: USER, pass: PASS, hotel: HOTEL, url: URL_API };
 
 async function consultar(extra, raw = false) {
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -22,7 +35,7 @@ async function consultar(extra, raw = false) {
 <Hotel id="${esc(cfg.hotel)}" />
 ${extra}
 </GetReservationKey>`;
-  const res = await fetch(cfg.url, { method: 'POST', headers: { 'Content-Type': 'application/xml' }, body: xml });
+  const res = await (dispatcher ? proxyFetch : fetch)(cfg.url, { ...(dispatcher ? { dispatcher } : {}), method: 'POST', headers: { 'Content-Type': 'application/xml' }, body: xml });
   const txt = await res.text();
   if (!res.ok) throw new Error(`Minihotel ${res.status}: ${txt.slice(0, 200)}`);
   return raw ? txt : parsear(txt);

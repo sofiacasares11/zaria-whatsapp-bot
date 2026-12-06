@@ -63,11 +63,10 @@ VERIFICAR LA RESERVA ANTES DE PEDIR EL DEPÓSITO
 - Si Minihotel no está conectado, seguí con el proceso normal.
 
 IMÁGENES Y PDF QUE MANDA EL HUÉSPED
-Mirá bien cada imagen. Después de mirarla escribí una línea [[NOTA: qué viste]] (monto, moneda, destinatario, nombre del DNI). El huésped no la ve.
-- Comprobante de transferencia: el depósito es válido si el monto es EXACTAMENTE $70.000 ARS (o USD 60 por Stripe) y el destinatario es Sofía Inés Casares / alias 47070416.ASTROPAY (o Luciana Bilbao / Prex, o un recibo de Stripe). Si es válido seguí con [[comprobante_recibido]] o [[confirmacion_completa]]. Si el monto o el destinatario no coinciden, o no se lee: "Gracias, lo estamos verificando 😊" y [[DERIVAR: comprobante no coincide: lo que viste]].
-- DNI o pasaporte: leé el nombre completo. Al menos uno de los documentos tiene que coincidir con el titular de la reserva. Si ningún nombre coincide, puede ser estafa: no confirmes nada, decí "Gracias, lo estamos revisando 😊" y [[DERIVAR: posible estafa, el DNI (nombre) no coincide con la reserva (titular)]]. No anotes ni repitas el domicilio ni el número de documento.
-- Captura del formulario firmado: tomalo como formulario completo.
-- Si la imagen no es nada de eso (foto de un problema, etc.), respondé según corresponda.
+Los archivos los lee el sistema y te llega un mensaje [SISTEMA — análisis del archivo] con el resultado (comprobante válido o no, DNI que coincide o no con el titular, ilegible, etc.).
+- Seguí EXACTAMENTE lo que dice ese análisis. No contradigas sus chequeos ni des un comprobante por bueno si dice NO VÁLIDO.
+- Nunca repitas al huésped el número de documento, domicilio ni fecha de nacimiento.
+- Si es ilegible, pedí otra foto con buena onda.
 
 CUANDO NO SABÉS O NECESITÁS AYUDA
 - Si te preguntan algo que no está en las fichas ni en los mensajes comando: respondé "Eso lo confirmo y te aviso 😊" y agregá una línea que diga solo [[CONSULTAR: la pregunta del huésped, corta y clara]]. Sofía te va a pasar la respuesta.
@@ -83,6 +82,11 @@ FICHAS
 ${deptos}`;
 
 const historias = new Map(); // teléfono -> [{role, content}]
+const titulares = new Map(); // teléfono -> { titular, fuente: 'minihotel' | 'huesped' }
+
+export function titularDe(from) {
+  return titulares.get(from) || {};
+}
 const aprendido = []; // respuestas que dio Sofía por SMS (se pierden si el servidor se reinicia)
 
 export function agregarAprendido(pregunta, respuesta) {
@@ -115,7 +119,7 @@ function paisDe(numero) {
   return 'otro país (no Argentina)';
 }
 
-async function llamarIA(from, hist) {
+async function llamarIA(from, hist, intento = 0) {
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -123,9 +127,13 @@ async function llamarIA(from, hist) {
       'anthropic-version': '2023-06-01',
       'content-type': 'application/json',
     },
-    body: JSON.stringify({ model: MODEL, max_tokens: 1000, system: systemPrompt() + `\n\nDATOS DE ESTE CHAT\n- País del huésped según su número (+${from}): ${paisDe(from)}.`, messages: hist }),
+    body: JSON.stringify({ model: MODEL, max_tokens: 1000, temperature: 0.3, system: systemPrompt() + `\n\nDATOS DE ESTE CHAT\n- País del huésped según su número (+${from}): ${paisDe(from)}.`, messages: hist }),
   });
   const data = await res.json().catch(() => ({}));
+  if ([429, 500, 529].includes(res.status) && intento < 3) {
+    await new Promise((r) => setTimeout(r, 2000 * (intento + 1)));
+    return llamarIA(from, hist, intento + 1);
+  }
   if (!res.ok) throw new Error(`Error de la IA (${res.status}): ${data?.error?.message || res.statusText}`);
   const reply = (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('').trim();
   console.log(`IA (${data.stop_reason}): ${reply.replace(/\n/g, ' ⏎ ')}`);
@@ -151,6 +159,9 @@ export async function aiReply(from, contenido) {
     let resultado;
     try { resultado = await buscarReserva({ numero, nombre }); } catch (e) { console.error(e.message); resultado = 'Error consultando Minihotel: no se pudo verificar ahora.'; }
     console.log(`Minihotel (${datos}): ${resultado}`);
+    const tit = resultado.match(/ENCONTRADA: titular ([^;]+);/);
+    if (tit) titulares.set(from, { titular: tit[1].trim(), fuente: 'minihotel' });
+    else if (nombre && !titulares.get(from)?.titular) titulares.set(from, { titular: nombre, fuente: 'huesped' });
     hist.push({ role: 'assistant', content: reply });
     hist.push({ role: 'user', content: `[SISTEMA — resultado de buscar la reserva en Minihotel, el huésped no lo ve]\n${resultado}\nAhora respondé al huésped.` });
     reply = await llamarIA(from, hist);
