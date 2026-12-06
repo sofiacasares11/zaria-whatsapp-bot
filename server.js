@@ -323,6 +323,24 @@ app.post('/telegram/:secreto', async (req, res) => {
   await respuestaAdmin(m.text, (t) => enviarTelegram(t, chat));
 });
 
+// Simulador de conversaciones para probar el bot sin WhatsApp (protegido con clave; no manda nada a nadie).
+const SIM_HASH = 'c138da790705deffa2caa830487fc33cc4d9bed742b43b2028b803702036f758';
+app.post('/simular', async (req, res) => {
+  const clave = crypto.createHash('sha256').update(String(req.get('x-sim-token') || '')).digest('hex');
+  if (clave !== SIM_HASH) return res.sendStatus(404);
+  const { telefono = '5490000000001', mensaje, reiniciar } = req.body || {};
+  const tel = String(telefono).replace(/\D/g, '');
+  if (!/^\d{8,15}$/.test(tel) || !tel.includes('00000')) return res.status(400).json({ error: 'usá un teléfono de prueba que contenga 00000' });
+  if (reiniciar) { await borrar(`hist:${tel}`); await borrar(`titular:${tel}`); await borrar(`docs:${tel}`); await borrar(`humano:${tel}`); }
+  if (!mensaje) return res.json({ ok: true });
+  try {
+    const r = await aiReply(tel, String(mensaje));
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 app.get('/estado', async (_req, res) => {
   res.json({
     ok: true,
