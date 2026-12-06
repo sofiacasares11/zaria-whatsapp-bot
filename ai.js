@@ -1,4 +1,5 @@
 import { buscarReserva } from './minihotel.js';
+import { leer, guardar, DIA } from './store.js';
 // Respuestas con IA (Claude, de Anthropic) usando las fichas de los departamentos.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -81,26 +82,30 @@ ${instruccionesComandos}
 FICHAS
 ${deptos}`;
 
-const historias = new Map(); // teléfono -> [{role, content}]
-const titulares = new Map(); // teléfono -> { titular, fuente: 'minihotel' | 'huesped' }
+// Todo se guarda en la memoria persistente (store.js): si el servidor se reinicia, el bot sigue la charla.
+const HIST_DIAS = 30;
+const leerHist = async (from) => (await leer(`hist:${from}`, [])) || [];
+const guardarHist = (from, hist) => guardar(`hist:${from}`, hist, HIST_DIAS * DIA);
 
-export function titularDe(from) {
-  return titulares.get(from) || {};
+export async function titularDe(from) {
+  return (await leer(`titular:${from}`, {})) || {};
 }
-const aprendido = []; // respuestas que dio Sofía por SMS (se pierden si el servidor se reinicia)
 
-export function agregarAprendido(pregunta, respuesta) {
+export async function agregarAprendido(pregunta, respuesta) {
+  const aprendido = (await leer('aprendido', [])) || [];
   aprendido.push({ pregunta, respuesta });
   while (aprendido.length > 50) aprendido.shift();
+  await guardar('aprendido', aprendido);
 }
 
-export function agregarTurnoBot(from, texto) {
-  const hist = historias.get(from) || [];
+export async function agregarTurnoBot(from, texto) {
+  const hist = await leerHist(from);
   hist.push({ role: 'assistant', content: texto });
-  historias.set(from, hist);
+  await guardarHist(from, hist);
 }
 
-function systemPrompt() {
+async function systemPrompt() {
+  const aprendido = (await leer('aprendido', [])) || [];
   if (!aprendido.length) return SYSTEM;
   return SYSTEM + '\n\nRESPUESTAS QUE YA DIO SOFÍA (usalas igual)\n' +
     aprendido.map((a) => `- ${a.pregunta} → ${a.respuesta}`).join('\n');
@@ -119,6 +124,15 @@ function paisDe(numero) {
   return 'otro país (no Argentina)';
 }
 
+// Datos guardados del chat, para que el bot no se pierda aunque la charla se retome días después.
+async function contextoChat(from, hist) {
+  let extra = '';
+  const t = await titularDe(from);
+  if (t.titular) extra += `\n- Reserva ya identificada: titular ${t.titular} (${t.fuente === 'minihotel' ? 'verificado en Minihotel' : 'según lo que dijo el huésped'})${t.resumen ? `; ${t.resumen}` : ''}. No le vuelvas a pedir el número salvo que haga falta.`;
+  if (hist.length <= 1) extra += '\n- No hay mensajes anteriores guardados de este chat. Si el huésped responde algo que no tiene sentido sin contexto (por ejemplo "sí", "ya está", un número suelto), no inventes: saludalo con naturalidad y preguntale en qué estaban o pedile el número de reserva y a nombre de quién está. Nunca digas que perdiste la conversación.';
+  return extra;
+}
+
 async function llamarIA(from, hist, intento = 0) {
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -127,7 +141,7 @@ async function llamarIA(from, hist, intento = 0) {
       'anthropic-version': '2023-06-01',
       'content-type': 'application/json',
     },
-    body: JSON.stringify({ model: MODEL, max_tokens: 1000, temperature: 0.3, system: systemPrompt() + `\n\nDATOS DE ESTE CHAT\n- País del huésped según su número (+${from}): ${paisDe(from)}.`, messages: hist }),
+    body: JSON.stringify({ model: MODEL, max_tokens: 1000, temperature: 0.3, system: (await systemPrompt()) + `\n\nDATOS DE ESTE CHAT\n- País del huésped según su número (+${from}): ${paisDe(from)}.` + (await contextoChat(from, hist)), messages: hist }),
   });
   const data = await res.json().catch(() => ({}));
   if ([429, 500, 529].includes(res.status) && intento < 3) {
@@ -143,7 +157,7 @@ async function llamarIA(from, hist, intento = 0) {
 
 // contenido: texto, o lista de bloques (imagen/PDF + texto) para Claude.
 export async function aiReply(from, contenido) {
-  const hist = historias.get(from) || [];
+  const hist = await leerHist(from);
   hist.push({ role: 'user', content: contenido });
   while (hist.length > 20) hist.shift();
   while (hist.length && hist[0].role !== 'user') hist.shift();
@@ -160,8 +174,9 @@ export async function aiReply(from, contenido) {
     try { resultado = await buscarReserva({ numero, nombre }); } catch (e) { console.error(e.message); resultado = 'Error consultando Minihotel: no se pudo verificar ahora.'; }
     console.log(`Minihotel (${datos}): ${resultado}`);
     const tit = resultado.match(/ENCONTRADA: titular ([^;]+);/);
-    if (tit) titulares.set(from, { titular: tit[1].trim(), fuente: 'minihotel' });
-    else if (nombre && !titulares.get(from)?.titular) titulares.set(from, { titular: nombre, fuente: 'huesped' });
+    const resumen = (resultado.match(/del (\S+) al (\S+); habitación ([^;]+)/) || []);
+    if (tit) await guardar(`titular:${from}`, { titular: tit[1].trim(), fuente: 'minihotel', resumen: resumen[0] || '' }, 60 * DIA);
+    else if (nombre && !(await titularDe(from)).titular) await guardar(`titular:${from}`, { titular: nombre, fuente: 'huesped' }, 60 * DIA);
     hist.push({ role: 'assistant', content: reply });
     hist.push({ role: 'user', content: `[SISTEMA — resultado de buscar la reserva en Minihotel, el huésped no lo ve]\n${resultado}\nAhora respondé al huésped.` });
     reply = await llamarIA(from, hist);
@@ -175,7 +190,7 @@ export async function aiReply(from, contenido) {
       m.content = `[mandó un archivo] ${texto}`.trim();
     }
   }
-  historias.set(from, hist);
+  await guardarHist(from, hist);
 
   // Separa en mensajes: líneas que son solo "---" o un comando [[nombre]].
   const mensajes = [];

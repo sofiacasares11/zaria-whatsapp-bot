@@ -1,5 +1,6 @@
 // Lectura de comprobantes y DNIs: la IA solo EXTRAE los datos; las reglas (monto, destinatario,
 // nombre del titular, comprobante repetido) las chequea el código, para que no dependan del criterio de la IA.
+import { leer, guardar, DIA } from './store.js';
 const API_KEY = process.env.ANTHROPIC_API_KEY;
 const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
 
@@ -55,8 +56,6 @@ async function extraer(bloque) {
   throw new Error('La IA está saturada, no se pudo leer el documento');
 }
 
-const docsPorChat = new Map(); // teléfono -> { coincide: bool, noCoinciden: n }
-const operacionesVistas = new Map(); // numero_operacion -> teléfono (se pierde si el servidor se reinicia)
 
 // Devuelve un texto para la IA de la conversación (el huésped no lo ve).
 export async function analizarDocumento(bloque, { from, titular, titularFuente }) {
@@ -82,9 +81,9 @@ export async function analizarDocumento(bloque, { from, titular, titularFuente }
     }
     if (d.numero_operacion) {
       const clave = norm(d.numero_operacion);
-      const previo = operacionesVistas.get(clave);
+      const previo = await leer(`operacion:${clave}`);
       if (previo && previo !== from) problemas.push(`ese número de operación ya lo mandó otro número (+${previo}): posible comprobante reutilizado`);
-      operacionesVistas.set(clave, from);
+      else await guardar(`operacion:${clave}`, from, 365 * DIA);
     }
     if (problemas.length) {
       return `COMPROBANTE NO VÁLIDO: ${problemas.join('; ')}. NO lo des por pagado. Decí "Gracias, lo estamos verificando 😊" y escribí [[DERIVAR: comprobante no coincide: ${problemas.join('; ')}]].`;
@@ -99,16 +98,18 @@ export async function analizarDocumento(bloque, { from, titular, titularFuente }
       return `${doc.toUpperCase()} de ${d.nombre_completo}. Todavía no sabemos a nombre de quién está la reserva: preguntale el titular antes de seguir. No repitas datos del documento.`;
     }
     const venc = d.vencido ? ` Ojo: el ${doc} parece vencido.` : '';
-    const est = docsPorChat.get(from) || { coincide: false, noCoinciden: 0 };
-    docsPorChat.set(from, est);
+    const est = (await leer(`docs:${from}`)) || { coincide: false, noCoinciden: 0 };
+    const guardarEst = () => guardar(`docs:${from}`, est, 60 * DIA);
     if (mismoNombre(titular, d.nombre_completo)) {
       est.coincide = true;
+      await guardarEst();
       return `${doc.toUpperCase()} OK: ${d.nombre_completo} coincide con el titular (${titular}).${venc} Agradecé y seguí con lo que falte.`;
     }
     if (est.coincide) {
       return `${doc.toUpperCase()} de un acompañante (${d.nombre_completo}). Ya tenemos el del titular, está todo bien.${venc} Agradecé y seguí.`;
     }
     est.noCoinciden++;
+    await guardarEst();
     const fuenteTxt = titularFuente === 'huesped' ? 'según lo que dijo el huésped' : 'según Minihotel';
     if (est.noCoinciden >= 3) {
       return `${doc.toUpperCase()} de ${d.nombre_completo}. Ya van ${est.noCoinciden} documentos y NINGUNO es del titular (${titular}, ${fuenteTxt}). Puede ser estafa: no confirmes nada, decí "Gracias, lo estamos revisando 😊" y [[DERIVAR: posible estafa, ningún documento coincide con el titular ${titular}]].${venc}`;

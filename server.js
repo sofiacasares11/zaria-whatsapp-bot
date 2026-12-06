@@ -5,7 +5,9 @@ import crypto from 'node:crypto';
 import { sendText, markAsRead, downloadMedia } from './whatsapp.js';
 import { aiEnabled, aiReply, agregarAprendido, agregarTurnoBot, titularDe } from './ai.js';
 import { analizarDocumento } from './documentos.js';
-import { enviarSmsAdmin, esAdmin, esDeTwilio } from './sms.js';
+import { enviarSmsAdmin, esAdmin, esDeTwilio, telegramEnabled, telegramSecreto, configurarWebhookTelegram, registrarAdminTelegram, chatAdminTelegram, enviarTelegram } from './sms.js';
+import { leer, guardar, borrar, DIA, memoriaPersistente } from './store.js';
+import { audioEnabled, transcribir } from './audio.js';
 import { probarSandbox } from './minihotel.js';
 
 const app = express();
@@ -18,9 +20,16 @@ app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: false }));
 
 // Chats que tomó una persona (el bot no responde) y preguntas esperando respuesta de Sofía.
-const modoHumano = new Map(); // teléfono -> vence (ms)
-const pendientes = []; // { id, huesped, nombre, pregunta }
-let proximoId = 1;
+// Estado guardado en la memoria persistente (sobrevive a reinicios).
+const enModoHumano = async (from) => Boolean(await leer(`humano:${from}`));
+async function ponerModoHumano(from) {
+  await guardar(`humano:${from}`, true, DIA);
+  const lista = new Set((await leer('humanos', [])) || []);
+  lista.add(from);
+  await guardar('humanos', [...lista], 2 * DIA);
+}
+const leerPendientes = async () => (await leer('pendientes', [])) || [];
+const guardarPendientes = (p) => guardar('pendientes', p, 14 * DIA);
 const ultimos4 = (n) => String(n).slice(-4);
 
 // Página simple para comprobar que el servidor está vivo.
@@ -107,14 +116,17 @@ async function procesarAcciones(from, name, acciones) {
   for (const a of acciones) {
           const quien = `${name || 'Huésped'} (+${from})`;
           if (a.tipo === 'CONSULTAR') {
-            const id = proximoId++;
+            const id = ((await leer('proximoId', 1)) || 1);
+            await guardar('proximoId', id + 1);
+            const pendientes = await leerPendientes();
             pendientes.push({ id, huesped: from, nombre: name, pregunta: a.texto });
+            await guardarPendientes(pendientes);
             await enviarSmsAdmin(
-              `Zaria Bot ❓ #${id} ${quien} pregunta: ${a.texto}\nRespondé este SMS con la respuesta tal cual se la mando al huésped.` +
+              `Zaria Bot ❓ #${id} ${quien} pregunta: ${a.texto}\nRespondé este mensaje con la respuesta tal cual se la mando al huésped.` +
               (pendientes.length > 1 ? ` Si hay varias, empezá con #${id}.` : '')
             );
           } else if (a.tipo === 'DERIVAR') {
-            modoHumano.set(from, Date.now() + 24 * 60 * 60 * 1000);
+            await ponerModoHumano(from);
             await enviarSmsAdmin(
               `Zaria Bot ⚠️ Necesita una persona: ${quien}. Motivo: ${a.texto}. Escribile vos por WhatsApp. ` +
               `El bot dejó de responderle por 24 h. Para que vuelva a responder mandá: LIBERAR ${ultimos4(from)}`
@@ -156,8 +168,10 @@ function juntarTexto(from, name, text) {
   clearTimeout(b.timer);
   b.timer = setTimeout(() => {
     buffers.delete(from);
-    if ((modoHumano.get(from) || 0) > Date.now()) return;
-    enCola(from, () => responderIA(from, name, b.textos.join('\n')));
+    enCola(from, async () => {
+      if (await enModoHumano(from)) return;
+      await responderIA(from, name, b.textos.join('\n'));
+    });
   }, ESPERA_MS);
   buffers.set(from, b);
 }
@@ -170,7 +184,7 @@ async function handleMessage({ from, name, msg }) {
     const text = msg.text.body.trim();
     console.log(`Mensaje de ${from}: ${text}`);
 
-    if ((modoHumano.get(from) || 0) > Date.now()) {
+    if (await enModoHumano(from)) {
       console.log(`Chat en modo humano, el bot no responde a ${from}`);
       return;
     }
@@ -191,7 +205,27 @@ async function handleMessage({ from, name, msg }) {
     return sendText(from, 'Perfecto, ya lo veo y te escribo 😊');
   }
 
-  if ((msg.type === 'image' || msg.type === 'document') && aiEnabled() && !((modoHumano.get(from) || 0) > Date.now())) {
+  if ((msg.type === 'image' || msg.type === 'document' || msg.type === 'audio') && await enModoHumano(from)) {
+    return console.log(`Chat en modo humano, el bot no responde a ${from}`);
+  }
+
+  if (msg.type === 'audio' && aiEnabled() && audioEnabled()) {
+    const media = msg.audio;
+    return enCola(from, async () => {
+      try {
+        const { buffer, mimeType } = await downloadMedia(media.id);
+        const texto = await transcribir(buffer, mimeType || media.mime_type);
+        console.log(`Audio de ${from} transcripto: ${texto}`);
+        if (!texto) return sendText(from, 'No llegué a escuchar bien el audio, ¿me lo repetís o me lo escribís? 🙏');
+        juntarTexto(from, name, `[mandó un audio, transcripción automática] ${texto}`);
+      } catch (err) {
+        console.error('No pude transcribir el audio:', err.message);
+        await sendText(from, 'Ahora no puedo escuchar el audio, ¿me lo escribís? 🙏');
+      }
+    });
+  }
+
+  if ((msg.type === 'image' || msg.type === 'document') && aiEnabled()) {
     const media = msg[msg.type];
     console.log(`Archivo recibido de ${from}: ${media.mime_type}`);
     return enCola(from, async () => {
@@ -206,7 +240,7 @@ async function handleMessage({ from, name, msg }) {
           bloque = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } };
         }
         if (!bloque) return sendText(from, '¡Recibido! ¿Me lo mandás como foto o PDF así lo puedo ver? 🙏');
-        const { titular, fuente } = titularDe(from);
+        const { titular, fuente } = await titularDe(from);
         const analisis = await analizarDocumento(bloque, { from, titular, titularFuente: fuente });
         const texto = `[SISTEMA — análisis del archivo que mandó el huésped, él no lo ve]\n${analisis}` +
           (media.caption ? `\nEl huésped escribió junto al archivo: "${media.caption}"` : '');
@@ -225,42 +259,80 @@ async function handleMessage({ from, name, msg }) {
   }
 
   if (msg.type === 'audio') {
-    return sendText(from, 'Ahora no puedo escuchar audios, ¿me lo escribís? 🙏');
+    return sendText(from, 'Perdón, ahora no puedo escuchar audios, ¿me lo escribís? 🙏');
   }
 
   return sendText(from, `${hola} ¿En qué te puedo ayudar?`);
 }
 
-// 4) Sofía responde por SMS (Twilio llama a esta URL).
-app.post('/sms', async (req, res) => {
-  res.type('text/xml').send('<Response></Response>');
-  if (!esDeTwilio(req)) return console.warn('SMS rechazado: firma de Twilio inválida');
-  if (!esAdmin(req.body.From)) return console.warn('SMS de un número que no es el de Sofía');
-
-  const texto = String(req.body.Body || '').trim();
+// 4) Respuestas de Sofía (por SMS o por Telegram).
+async function respuestaAdmin(texto, responder) {
+  texto = String(texto || '').trim();
   const liberar = texto.match(/^liberar\s*(\d{4})?/i);
   if (liberar) {
-    for (const tel of modoHumano.keys()) {
-      if (!liberar[1] || tel.endsWith(liberar[1])) modoHumano.delete(tel);
+    const lista = (await leer('humanos', [])) || [];
+    const quedan = [];
+    for (const tel of lista) {
+      if (!liberar[1] || tel.endsWith(liberar[1])) await borrar(`humano:${tel}`);
+      else quedan.push(tel);
     }
-    return enviarSmsAdmin('Listo, el bot vuelve a responder ✅');
+    await guardar('humanos', quedan, 2 * DIA);
+    return responder('Listo, el bot vuelve a responder ✅');
+  }
+  if (/^(estado|pendientes)$/i.test(texto)) {
+    const p = await leerPendientes();
+    return responder(p.length ? `Preguntas pendientes:\n${p.map((x) => `#${x.id} ${x.nombre || ''} (+${x.huesped}): ${x.pregunta}`).join('\n')}` : 'No hay preguntas pendientes 👍');
   }
 
+  const pendientes = await leerPendientes();
   const conId = texto.match(/^#(\d+)\s+([\s\S]+)/);
   const idx = conId ? pendientes.findIndex((p) => p.id === Number(conId[1])) : 0;
   const respuesta = conId ? conId[2].trim() : texto;
   const p = pendientes[idx];
-  if (!p) return enviarSmsAdmin('No tengo preguntas pendientes 👍');
+  if (!p) return responder('No tengo preguntas pendientes 👍 (para liberar un chat mandá: LIBERAR y los últimos 4 números)');
   pendientes.splice(idx, 1);
+  await guardarPendientes(pendientes);
   try {
     await sendText(p.huesped, respuesta);
-    agregarTurnoBot(p.huesped, respuesta);
-    agregarAprendido(p.pregunta, respuesta);
-    if (pendientes.length) await enviarSmsAdmin(`Enviado ✅ Quedan ${pendientes.length} preguntas. Próxima: #${pendientes[0].id} ${pendientes[0].pregunta}`);
+    await agregarTurnoBot(p.huesped, respuesta);
+    await agregarAprendido(p.pregunta, respuesta);
+    await responder(pendientes.length ? `Enviado ✅ Quedan ${pendientes.length}. Próxima: #${pendientes[0].id} ${pendientes[0].pregunta}` : 'Enviado ✅');
   } catch (err) {
     console.error(err.message);
-    await enviarSmsAdmin(`No pude mandarle la respuesta al huésped (+${p.huesped}). Escribile vos por WhatsApp.`);
+    await responder(`No pude mandarle la respuesta al huésped (+${p.huesped}). Escribile vos por WhatsApp.`);
   }
+}
+
+app.post('/sms', async (req, res) => {
+  res.type('text/xml').send('<Response></Response>');
+  if (!esDeTwilio(req)) return console.warn('SMS rechazado: firma de Twilio inválida');
+  if (!esAdmin(req.body.From)) return console.warn('SMS de un número que no es el de Sofía');
+  await respuestaAdmin(req.body.Body, (t) => enviarSmsAdmin(t));
 });
 
-app.listen(PORT, () => console.log(`Servidor escuchando en el puerto ${PORT}`));
+app.post('/telegram/:secreto', async (req, res) => {
+  res.sendStatus(200);
+  if (!telegramEnabled() || req.params.secreto !== telegramSecreto()) return;
+  const m = req.body?.message;
+  if (!m?.text) return;
+  const chat = String(m.chat.id);
+  if (/^\/start/.test(m.text)) {
+    if (await registrarAdminTelegram(chat)) return enviarTelegram('¡Listo! Desde ahora te aviso por acá cuando el bot necesite ayuda ✅\nRespondé mis mensajes para contestarle al huésped. Comandos: PENDIENTES, LIBERAR 1234.', chat);
+  }
+  if (String(await chatAdminTelegram()) !== chat) return enviarTelegram('Este bot es privado.', chat);
+  await respuestaAdmin(m.text, (t) => enviarTelegram(t, chat));
+});
+
+app.get('/estado', async (_req, res) => {
+  res.json({
+    ok: true,
+    memoria: memoriaPersistente() ? 'persistente (Upstash)' : 'temporal (se borra al reiniciar)',
+    audios: audioEnabled() ? 'sí' : 'no (falta GROQ_API_KEY)',
+    avisos: telegramEnabled() ? ((await chatAdminTelegram()) ? 'Telegram' : 'Telegram (falta mandar /start)') : 'sin Telegram',
+  });
+});
+
+app.listen(PORT, () => {
+  console.log(`Servidor escuchando en el puerto ${PORT}`);
+  configurarWebhookTelegram(URL_PUBLICA).catch((e) => console.error(e.message));
+});
