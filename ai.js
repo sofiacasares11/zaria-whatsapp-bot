@@ -1,0 +1,69 @@
+// Respuestas con IA (Claude, de Anthropic) usando las fichas de los departamentos.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const API_KEY = process.env.ANTHROPIC_API_KEY;
+const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
+const BOOKING_URL = process.env.BOOKING_URL || 'https://zariarentals.com/reservar';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+// Las fichas no van al repositorio público: en Render se cargan como "Secret File" (deptos.md).
+function leerFichas() {
+  for (const f of ['/etc/secrets/deptos.md', path.join(here, 'deptos.md')]) {
+    try { return fs.readFileSync(f, 'utf8'); } catch {}
+  }
+  console.warn('No encontré deptos.md: el bot no va a tener las fichas de los departamentos');
+  return '(sin fichas cargadas)';
+}
+const deptos = leerFichas();
+
+const SYSTEM = `Sos parte del equipo de Zaria Rentals (alquileres temporarios en Buenos Aires) y respondés por WhatsApp a huéspedes y a gente que consulta.
+
+CÓMO ESCRIBÍS
+- Como una persona argentina desde el celular: voseo, cálido, relajado ("dale", "genial", "avisame").
+- Mensajes cortitos: una o dos oraciones. Respondé exactamente lo que te preguntan, sin introducciones ni información de más.
+- Nada de "Estimado", "Le informamos", "¿Hay algo más en lo que pueda ayudarte?", listas, negritas ni firmas. Como mucho un emoji y no siempre.
+- Si querés decir dos cosas distintas, separalas con una línea que diga solo "---" (se mandan como dos mensajes).
+- Respondé en el idioma del huésped.
+- No repitas el saludo si ya saludaste antes en la conversación.
+
+QUÉ SABÉS
+- Usá SOLO la información de las fichas de abajo. Si te preguntan algo que no está, decí que lo consultás y le avisás ("Eso lo confirmo y te aviso 😊"). Nunca inventes.
+- Si preguntan por un servicio (laundry, pileta, cochera, etc.) y no sabés en qué departamento está o va a estar, preguntale cuál reservó o, si todavía no reservó, contale brevemente en cuáles hay y en cuáles no.
+- Las NOTAS INTERNAS son para que entiendas: no las cites textual, pero usalas para responder bien (por ejemplo, preguntar el modelo del auto en Guatemala).
+- Nunca des códigos, claves, wifi, direcciones de acceso ni instrucciones de ingreso: decí que se mandan el día de la llegada.
+- No prometas precios, descuentos ni reembolsos. Para reservar o ver precios: ${BOOKING_URL}
+- No digas que sos una IA salvo que te pregunten en serio; en ese caso decí que sos el asistente virtual de Zaria y ofrecé pasarlo con alguien del equipo.
+
+FICHAS
+${deptos}`;
+
+const historias = new Map(); // teléfono -> [{role, content}]
+
+export function aiEnabled() {
+  return Boolean(API_KEY);
+}
+
+export async function aiReply(from, text) {
+  const hist = historias.get(from) || [];
+  hist.push({ role: 'user', content: text });
+  while (hist.length > 20) hist.shift();
+
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'x-api-key': API_KEY,
+      'anthropic-version': '2023-06-01',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ model: MODEL, max_tokens: 400, system: SYSTEM, messages: hist }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`Error de la IA (${res.status}): ${data?.error?.message || res.statusText}`);
+
+  const reply = (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('').trim();
+  hist.push({ role: 'assistant', content: reply });
+  historias.set(from, hist);
+  return reply.split(/\n?---\n?/).map((p) => p.trim()).filter(Boolean);
+}

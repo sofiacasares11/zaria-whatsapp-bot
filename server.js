@@ -3,6 +3,7 @@ import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
 import { sendText, markAsRead } from './whatsapp.js';
+import { aiEnabled, aiReply } from './ai.js';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -88,6 +89,20 @@ async function handleMessage({ from, name, msg }) {
   if (msg.type === 'text') {
     const text = msg.text.body.trim();
     console.log(`Mensaje de ${from}: ${text}`);
+
+    if (aiEnabled()) {
+      try {
+        const partes = await aiReply(from, text);
+        for (let i = 0; i < partes.length; i++) {
+          if (i > 0) await pausa(1500);
+          await sendText(from, partes[i]);
+        }
+        return;
+      } catch (err) {
+        console.error(err.message);
+        return sendText(from, 'Dame un minutito y te respondo 🙏');
+      }
+    }
 
     if (/reserv|disponib|fecha|lugar|libre/i.test(text)) {
       return sendText(from, `${hola} Dale, ¿para qué fechas y cuántas personas?`);
