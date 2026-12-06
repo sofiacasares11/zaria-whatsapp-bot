@@ -44,7 +44,7 @@ async function extraer(bloque) {
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: { 'x-api-key': API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-      body: JSON.stringify({ model: MODEL, max_tokens: 600, temperature: 0, messages: [{ role: 'user', content: [bloque, { type: 'text', text: PROMPT }] }] }),
+      body: JSON.stringify({ model: MODEL, max_tokens: 600, messages: [{ role: 'user', content: [bloque, { type: 'text', text: PROMPT }] }] }),
     });
     const data = await res.json().catch(() => ({}));
     if ([429, 500, 529].includes(res.status)) { await new Promise((r) => setTimeout(r, 2000 * (intento + 1))); continue; }

@@ -141,7 +141,7 @@ async function llamarIA(from, hist, intento = 0) {
       'anthropic-version': '2023-06-01',
       'content-type': 'application/json',
     },
-    body: JSON.stringify({ model: MODEL, max_tokens: 1000, temperature: 0.3, system: (await systemPrompt()) + `\n\nDATOS DE ESTE CHAT\n- País del huésped según su número (+${from}): ${paisDe(from)}.` + (await contextoChat(from, hist)), messages: hist }),
+    body: JSON.stringify({ model: MODEL, max_tokens: 1000, system: (await systemPrompt()) + `\n\nDATOS DE ESTE CHAT\n- País del huésped según su número (+${from}): ${paisDe(from)}.` + (await contextoChat(from, hist)), messages: hist }),
   });
   const data = await res.json().catch(() => ({}));
   if ([429, 500, 529].includes(res.status) && intento < 3) {
