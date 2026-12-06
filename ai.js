@@ -1,3 +1,4 @@
+import { buscarReserva } from './minihotel.js';
 // Respuestas con IA (Claude, de Anthropic) usando las fichas de los departamentos.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -54,6 +55,20 @@ QUÉ SABÉS
 - Los datos de transferencia (alias/CVU) mandalos solo cuando el huésped tiene que pagar el depósito o los pide.
 - No digas que sos una IA salvo que te pregunten en serio; en ese caso decí que sos el asistente virtual de Zaria y ofrecé pasarlo con alguien del equipo.
 
+VERIFICAR LA RESERVA ANTES DE PEDIR EL DEPÓSITO
+- Cuando alguien dice que tiene una reserva, ANTES de mandar la confirmación pedile el número de reserva de Booking y a nombre de quién está (si no lo dijo). Ej.: "¡Hola! ¿Cómo estás? 😊 ¿Me pasás el número de reserva y a nombre de quién está así la busco?"
+- Con esos datos escribí una línea [[BUSCAR_RESERVA: numero=XXXX, nombre=Nombre Apellido]]. El sistema te devuelve lo que encontró en Minihotel.
+- Si la encuentra y está todo bien: decile brevemente que la encontraste (departamento y fechas) y mandá la confirmación que corresponda.
+- Si no la encuentra, está CANCELADA, está en la fila fantasma (F-) o hay OVERBOOKING: NO pidas el depósito. Decí "Dame un ratito que reviso tu reserva y te escribo 😊" y [[DERIVAR: motivo]].
+- Si Minihotel no está conectado, seguí con el proceso normal.
+
+IMÁGENES Y PDF QUE MANDA EL HUÉSPED
+Mirá bien cada imagen. Después de mirarla escribí una línea [[NOTA: qué viste]] (monto, moneda, destinatario, nombre del DNI). El huésped no la ve.
+- Comprobante de transferencia: el depósito es válido si el monto es EXACTAMENTE $70.000 ARS (o USD 60 por Stripe) y el destinatario es Sofía Inés Casares / alias 47070416.ASTROPAY (o Luciana Bilbao / Prex, o un recibo de Stripe). Si es válido seguí con [[comprobante_recibido]] o [[confirmacion_completa]]. Si el monto o el destinatario no coinciden, o no se lee: "Gracias, lo estamos verificando 😊" y [[DERIVAR: comprobante no coincide: lo que viste]].
+- DNI o pasaporte: leé el nombre completo. Al menos uno de los documentos tiene que coincidir con el titular de la reserva. Si ningún nombre coincide, puede ser estafa: no confirmes nada, decí "Gracias, lo estamos revisando 😊" y [[DERIVAR: posible estafa, el DNI (nombre) no coincide con la reserva (titular)]]. No anotes ni repitas el domicilio ni el número de documento.
+- Captura del formulario firmado: tomalo como formulario completo.
+- Si la imagen no es nada de eso (foto de un problema, etc.), respondé según corresponda.
+
 CUANDO NO SABÉS O NECESITÁS AYUDA
 - Si te preguntan algo que no está en las fichas ni en los mensajes comando: respondé "Eso lo confirmo y te aviso 😊" y agregá una línea que diga solo [[CONSULTAR: la pregunta del huésped, corta y clara]]. Sofía te va a pasar la respuesta.
 - Si el huésped está enojado, reclama, quiere hablar con una persona, hay un problema en el departamento, quiere cambiar fechas, o no sabés cómo manejar la situación: respondé algo breve y cálido como "Ya le aviso a alguien del equipo para que te escriba 🙏" y agregá una línea [[DERIVAR: motivo corto]]. Después de eso no seguís respondiendo en ese chat.
@@ -100,11 +115,7 @@ function paisDe(numero) {
   return 'otro país (no Argentina)';
 }
 
-export async function aiReply(from, text) {
-  const hist = historias.get(from) || [];
-  hist.push({ role: 'user', content: text });
-  while (hist.length > 20) hist.shift();
-
+async function llamarIA(from, hist) {
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -116,11 +127,43 @@ export async function aiReply(from, text) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`Error de la IA (${res.status}): ${data?.error?.message || res.statusText}`);
-
   const reply = (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('').trim();
   console.log(`IA (${data.stop_reason}): ${reply.replace(/\n/g, ' ⏎ ')}`);
   if (data.stop_reason === 'max_tokens') throw new Error('Respuesta de la IA incompleta');
+  return reply;
+}
+
+// contenido: texto, o lista de bloques (imagen/PDF + texto) para Claude.
+export async function aiReply(from, contenido) {
+  const hist = historias.get(from) || [];
+  hist.push({ role: 'user', content: contenido });
+  while (hist.length > 20) hist.shift();
+  while (hist.length && hist[0].role !== 'user') hist.shift();
+
+  let reply = await llamarIA(from, hist);
+  // Si pide buscar la reserva en Minihotel, la buscamos y le pasamos el resultado (máx. 2 veces).
+  for (let i = 0; i < 2; i++) {
+    const busq = reply.match(/\[\[BUSCAR_RESERVA:\s*(.+?)\]\]/i);
+    if (!busq) break;
+    const datos = busq[1];
+    const numero = (datos.match(/numero\s*=\s*([\w-]+)/i) || [])[1] || '';
+    const nombre = ((datos.match(/nombre\s*=\s*([^,|\]]+)/i) || [])[1] || '').trim();
+    let resultado;
+    try { resultado = await buscarReserva({ numero, nombre }); } catch (e) { console.error(e.message); resultado = 'Error consultando Minihotel: no se pudo verificar ahora.'; }
+    console.log(`Minihotel (${datos}): ${resultado}`);
+    hist.push({ role: 'assistant', content: reply });
+    hist.push({ role: 'user', content: `[SISTEMA — resultado de buscar la reserva en Minihotel, el huésped no lo ve]\n${resultado}\nAhora respondé al huésped.` });
+    reply = await llamarIA(from, hist);
+  }
+
   hist.push({ role: 'assistant', content: reply });
+  // Las imágenes/PDF no se guardan en el historial (pesan): quedan como texto.
+  for (const m of hist) {
+    if (Array.isArray(m.content)) {
+      const texto = m.content.filter((b) => b.type === 'text').map((b) => b.text).join(' ');
+      m.content = `[mandó un archivo] ${texto}`.trim();
+    }
+  }
   historias.set(from, hist);
 
   // Separa en mensajes: líneas que son solo "---" o un comando [[nombre]].
@@ -131,6 +174,7 @@ export async function aiReply(from, text) {
   for (const linea of reply.split('\n')) {
     const accion = linea.trim().match(/^\[\[(CONSULTAR|DERIVAR):\s*(.+?)\]\]$/i);
     if (accion) { cerrar(); acciones.push({ tipo: accion[1].toUpperCase(), texto: accion[2] }); continue; }
+    if (/^\[\[(NOTA|BUSCAR_RESERVA):/i.test(linea.trim())) { cerrar(); continue; } // internas, no se mandan
     const cmd = linea.trim().match(/^\[\[([\w-]+)\]\]$/);
     if (linea.trim() === '---') { cerrar(); continue; }
     if (cmd) {

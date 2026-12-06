@@ -2,7 +2,7 @@
 import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
-import { sendText, markAsRead } from './whatsapp.js';
+import { sendText, markAsRead, downloadMedia } from './whatsapp.js';
 import { aiEnabled, aiReply, agregarAprendido, agregarTurnoBot } from './ai.js';
 import { enviarSmsAdmin, esAdmin, esDeTwilio } from './sms.js';
 
@@ -90,6 +90,26 @@ app.post('/webhook', async (req, res) => {
 //    Acá es donde después se conecta la IA, Minihotel y la planilla.
 const pausa = (ms) => new Promise((r) => setTimeout(r, ms));
 
+async function procesarAcciones(from, name, acciones) {
+  for (const a of acciones) {
+          const quien = `${name || 'Huésped'} (+${from})`;
+          if (a.tipo === 'CONSULTAR') {
+            const id = proximoId++;
+            pendientes.push({ id, huesped: from, nombre: name, pregunta: a.texto });
+            await enviarSmsAdmin(
+              `Zaria Bot ❓ #${id} ${quien} pregunta: ${a.texto}\nRespondé este SMS con la respuesta tal cual se la mando al huésped.` +
+              (pendientes.length > 1 ? ` Si hay varias, empezá con #${id}.` : '')
+            );
+          } else if (a.tipo === 'DERIVAR') {
+            modoHumano.set(from, Date.now() + 24 * 60 * 60 * 1000);
+            await enviarSmsAdmin(
+              `Zaria Bot ⚠️ Necesita una persona: ${quien}. Motivo: ${a.texto}. Escribile vos por WhatsApp. ` +
+              `El bot dejó de responderle por 24 h. Para que vuelva a responder mandá: LIBERAR ${ultimos4(from)}`
+            );
+          }
+        }
+}
+
 async function handleMessage({ from, name, msg }) {
   const nombre = (name || '').trim().split(/\s+/)[0] || '';
   const hola = nombre ? `¡Hola ${nombre}!` : '¡Hola!';
@@ -110,23 +130,7 @@ async function handleMessage({ from, name, msg }) {
           if (i > 0) await pausa(1500);
           await sendText(from, mensajes[i]);
         }
-        for (const a of acciones) {
-          const quien = `${name || 'Huésped'} (+${from})`;
-          if (a.tipo === 'CONSULTAR') {
-            const id = proximoId++;
-            pendientes.push({ id, huesped: from, nombre: name, pregunta: a.texto });
-            await enviarSmsAdmin(
-              `Zaria Bot ❓ #${id} ${quien} pregunta: ${a.texto}\nRespondé este SMS con la respuesta tal cual se la mando al huésped.` +
-              (pendientes.length > 1 ? ` Si hay varias, empezá con #${id}.` : '')
-            );
-          } else if (a.tipo === 'DERIVAR') {
-            modoHumano.set(from, Date.now() + 24 * 60 * 60 * 1000);
-            await enviarSmsAdmin(
-              `Zaria Bot ⚠️ Necesita una persona: ${quien}. Motivo: ${a.texto}. Escribile vos por WhatsApp. ` +
-              `El bot dejó de responderle por 24 h. Para que vuelva a responder mandá: LIBERAR ${ultimos4(from)}`
-            );
-          }
-        }
+        await procesarAcciones(from, name, acciones);
         return;
       } catch (err) {
         console.error(err.message);
@@ -143,6 +147,34 @@ async function handleMessage({ from, name, msg }) {
       return sendText(from, 'Contame, ¿ya tenés una reserva o querés consultar disponibilidad?');
     }
     return sendText(from, 'Perfecto, ya lo veo y te escribo 😊');
+  }
+
+  if ((msg.type === 'image' || msg.type === 'document') && aiEnabled() && !((modoHumano.get(from) || 0) > Date.now())) {
+    const media = msg[msg.type];
+    console.log(`Archivo recibido de ${from}: ${media.mime_type}`);
+    try {
+      const { buffer, mimeType } = await downloadMedia(media.id);
+      const tipo = (mimeType || media.mime_type || '').split(';')[0];
+      const data = buffer.toString('base64');
+      let bloque;
+      if (/^image\/(jpeg|png|gif|webp)$/.test(tipo) && buffer.length < 5_000_000) {
+        bloque = { type: 'image', source: { type: 'base64', media_type: tipo, data } };
+      } else if (tipo === 'application/pdf' && buffer.length < 20_000_000) {
+        bloque = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } };
+      }
+      if (bloque) {
+        const texto = media.caption ? `El huésped mandó este archivo con el texto: "${media.caption}"` : 'El huésped mandó este archivo.';
+        const { mensajes, acciones } = await aiReply(from, [bloque, { type: 'text', text: texto }]);
+        for (let i = 0; i < mensajes.length; i++) {
+          if (i > 0) await pausa(1500);
+          await sendText(from, mensajes[i]);
+        }
+        await procesarAcciones(from, name, acciones);
+        return;
+      }
+    } catch (err) {
+      console.error('No pude leer el archivo:', err.message);
+    }
   }
 
   if (msg.type === 'image' || msg.type === 'document') {
