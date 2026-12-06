@@ -1,0 +1,19 @@
+{
+  "name": "whatsapp-zaria",
+  "version": "1.0.0",
+  "description": "Servidor de WhatsApp Cloud API (Meta) para Zaria Rentals",
+  "type": "module",
+  "main": "server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "send-test": "node send-test.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.21.2"
+  }
+}
