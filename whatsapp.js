@@ -12,7 +12,41 @@ function checkConfig() {
   }
 }
 
+// Números argentinos: WhatsApp los manda como 549 + área + número (ej. 5491139151660),
+// pero la lista de prueba de Meta a veces los guarda como 54 + área + 15 + número.
+// Si Meta rechaza el número (#131030), probamos esas variantes.
+function argentineVariants(to) {
+  const n = String(to || '');
+  if (!/^549\d{10}$/.test(n)) return [];
+  const rest = n.slice(3); // área + número, 10 dígitos
+  const variants = [];
+  for (const areaLen of [2, 3, 4]) {
+    variants.push('54' + rest.slice(0, areaLen) + '15' + rest.slice(areaLen));
+  }
+  variants.push('54' + rest);
+  return variants;
+}
+
 async function callApi(path, body) {
+  try {
+    return await callApiOnce(path, body);
+  } catch (err) {
+    if (body?.to && /131030/.test(err.message)) {
+      for (const alt of argentineVariants(body.to)) {
+        try {
+          const data = await callApiOnce(path, { ...body, to: alt });
+          console.log(`Enviado usando el formato alternativo ${alt}`);
+          return data;
+        } catch (e) {
+          if (!/131030/.test(e.message)) throw e;
+        }
+      }
+    }
+    throw err;
+  }
+}
+
+async function callApiOnce(path, body) {
   checkConfig();
   const res = await fetch(`${BASE}/${path}`, {
     method: 'POST',
