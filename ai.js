@@ -19,6 +19,21 @@ function leerSecreto(nombre) {
 const deptos = leerSecreto('deptos.md') || '(sin fichas cargadas)';
 const plantillas = leerSecreto('plantillas.md');
 
+// Mensajes comando: bloques "=== nombre" ... hasta el próximo "===". Se mandan tal cual.
+const comandos = {};
+{
+  const partes = plantillas.split(/^=== (.+)$/m);
+  for (let i = 1; i < partes.length; i += 2) {
+    const nombre = partes[i].trim();
+    if (nombre !== 'FIN') comandos[nombre] = partes[i + 1].trim();
+  }
+}
+// Para que la IA vea solo las instrucciones y los nombres (no hace falta repetir el texto entero).
+const listaComandos = Object.entries(comandos)
+  .map(([n, t]) => `- [[${n}]]: ${t.slice(0, 120).replace(/\n+/g, ' ')}…`)
+  .join('\n');
+const instruccionesComandos = plantillas.split(/^=== FIN$/m)[1] || '';
+
 const SYSTEM = `Sos parte del equipo de Zaria Rentals (alquileres temporarios en Buenos Aires) y respondés por WhatsApp a huéspedes y a gente que consulta.
 
 CÓMO ESCRIBÍS
@@ -39,10 +54,13 @@ QUÉ SABÉS
 - Los datos de transferencia (alias/CVU) mandalos solo cuando el huésped tiene que pagar el depósito o los pide.
 - No digas que sos una IA salvo que te pregunten en serio; en ese caso decí que sos el asistente virtual de Zaria y ofrecé pasarlo con alguien del equipo.
 
-FICHAS
-${deptos}
+MENSAJES COMANDO
+Hay mensajes armados por el equipo que se mandan TAL CUAL. Para mandar uno, escribí una línea que diga solo [[nombre]]. Nunca los resumas ni escribas tu versión.
+${listaComandos}
+${instruccionesComandos}
 
-${plantillas}`;
+FICHAS
+${deptos}`;
 
 const historias = new Map(); // teléfono -> [{role, content}]
 
@@ -62,13 +80,32 @@ export async function aiReply(from, text) {
       'anthropic-version': '2023-06-01',
       'content-type': 'application/json',
     },
-    body: JSON.stringify({ model: MODEL, max_tokens: 400, system: SYSTEM, messages: hist }),
+    body: JSON.stringify({ model: MODEL, max_tokens: 1000, system: SYSTEM, messages: hist }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`Error de la IA (${res.status}): ${data?.error?.message || res.statusText}`);
 
   const reply = (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('').trim();
+  console.log(`IA (${data.stop_reason}): ${reply.replace(/\n/g, ' ⏎ ')}`);
+  if (data.stop_reason === 'max_tokens') throw new Error('Respuesta de la IA incompleta');
   hist.push({ role: 'assistant', content: reply });
   historias.set(from, hist);
-  return reply.split(/\n?---\n?/).map((p) => p.trim()).filter(Boolean);
+
+  // Separa en mensajes: líneas que son solo "---" o un comando [[nombre]].
+  const mensajes = [];
+  let actual = [];
+  const cerrar = () => { const t = actual.join('\n').trim(); if (t) mensajes.push(t); actual = []; };
+  for (const linea of reply.split('\n')) {
+    const cmd = linea.trim().match(/^\[\[([\w-]+)\]\]$/);
+    if (linea.trim() === '---') { cerrar(); continue; }
+    if (cmd) {
+      cerrar();
+      if (comandos[cmd[1]]) mensajes.push(comandos[cmd[1]]);
+      else console.warn(`Comando desconocido: ${cmd[1]}`);
+      continue;
+    }
+    actual.push(linea);
+  }
+  cerrar();
+  return mensajes;
 }
