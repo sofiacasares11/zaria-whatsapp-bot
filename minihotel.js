@@ -69,7 +69,7 @@ export async function buscarReserva(p) {
 
 async function buscarReservaCon({ numero, nombre }) {
   let encontradas = [];
-  const num = String(numero || '').replace(/\D/g, '');
+  const num = String(numero || '').trim().replace(/\s+/g, '');
   if (num) encontradas = await consultar(`<BookingSearch ReservationNumber="${esc(num)}" />`);
   if (!encontradas.length && num) encontradas = await consultar(`<BookingSearch Minihotel_reservation_id="${esc(num)}" />`);
   if (!encontradas.length && nombre) {
