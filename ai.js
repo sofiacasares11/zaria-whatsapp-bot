@@ -91,6 +91,15 @@ export function aiEnabled() {
   return Boolean(API_KEY);
 }
 
+function paisDe(numero) {
+  const n = String(numero || '');
+  const paises = [['598', 'Uruguay'], ['595', 'Paraguay'], ['591', 'Bolivia'], ['593', 'Ecuador'], ['54', 'Argentina'],
+    ['55', 'Brasil'], ['56', 'Chile'], ['51', 'Perú'], ['57', 'Colombia'], ['58', 'Venezuela'], ['52', 'México'],
+    ['34', 'España'], ['1', 'Estados Unidos/Canadá']];
+  for (const [codigo, pais] of paises) if (n.startsWith(codigo)) return pais;
+  return 'otro país (no Argentina)';
+}
+
 export async function aiReply(from, text) {
   const hist = historias.get(from) || [];
   hist.push({ role: 'user', content: text });
@@ -103,7 +112,7 @@ export async function aiReply(from, text) {
       'anthropic-version': '2023-06-01',
       'content-type': 'application/json',
     },
-    body: JSON.stringify({ model: MODEL, max_tokens: 1000, system: systemPrompt(), messages: hist }),
+    body: JSON.stringify({ model: MODEL, max_tokens: 1000, system: systemPrompt() + `\n\nDATOS DE ESTE CHAT\n- País del huésped según su número (+${from}): ${paisDe(from)}.`, messages: hist }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`Error de la IA (${res.status}): ${data?.error?.message || res.statusText}`);
