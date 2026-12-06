@@ -11,17 +11,21 @@ export function minihotelEnabled() {
 const esc = (v) => String(v ?? '').replace(/[<>&"']/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
 const attr = (tag, name) => (tag.match(new RegExp(`\\b${name}="([^"]*)"`, 'i')) || [])[1] || '';
 
-async function consultar(extra) {
+// Credenciales públicas del sandbox, publicadas en la documentación de Minihotel (datos de prueba).
+const SANDBOX = { user: 'Test', pass: '3657488', hotel: 'sandbox', url: 'https://sandbox.minihotel.cloud/api/Agents/Sci/Reservation/GetReservationKey' };
+let cfg = { user: USER, pass: PASS, hotel: HOTEL, url: URL_API };
+
+async function consultar(extra, raw = false) {
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <GetReservationKey>
-<Authentication username="${esc(USER)}" password="${esc(PASS)}" />
-<Hotel id="${esc(HOTEL)}" />
+<Authentication username="${esc(cfg.user)}" password="${esc(cfg.pass)}" />
+<Hotel id="${esc(cfg.hotel)}" />
 ${extra}
 </GetReservationKey>`;
-  const res = await fetch(URL_API, { method: 'POST', headers: { 'Content-Type': 'application/xml' }, body: xml });
+  const res = await fetch(cfg.url, { method: 'POST', headers: { 'Content-Type': 'application/xml' }, body: xml });
   const txt = await res.text();
   if (!res.ok) throw new Error(`Minihotel ${res.status}: ${txt.slice(0, 200)}`);
-  return parsear(txt);
+  return raw ? txt : parsear(txt);
 }
 
 function parsear(xml) {
@@ -56,13 +60,18 @@ const iso = (d) => d.toISOString().slice(0, 10);
 
 // Busca una reserva por número de Booking o por nombre, y chequea si hay otra reserva en la misma
 // habitación y fechas (overbooking). Devuelve un texto para la IA.
-export async function buscarReserva({ numero, nombre }) {
+export async function buscarReserva(p) {
   if (!minihotelEnabled()) {
     return 'Minihotel todavía no está conectado: no se puede verificar. Seguí con el proceso normal y anotá el número y el nombre con [[NOTA: ...]].';
   }
+  return buscarReservaCon(p);
+}
+
+async function buscarReservaCon({ numero, nombre }) {
   let encontradas = [];
   const num = String(numero || '').replace(/\D/g, '');
   if (num) encontradas = await consultar(`<BookingSearch ReservationNumber="${esc(num)}" />`);
+  if (!encontradas.length && num) encontradas = await consultar(`<BookingSearch Minihotel_reservation_id="${esc(num)}" />`);
   if (!encontradas.length && nombre) {
     const partes = String(nombre).trim().split(/\s+/);
     const apellido = partes.pop();
@@ -94,4 +103,24 @@ export async function buscarReserva({ numero, nombre }) {
       : ' Sin overbooking.';
   }
   return resultado;
+}
+
+// Prueba contra el SANDBOX público de Minihotel (no toca datos reales). Uso temporal para validar.
+export async function probarSandbox({ desde, hasta, numero, nombre }) {
+  const anterior = cfg;
+  cfg = SANDBOX;
+  try {
+    const out = {};
+    if (desde && hasta) {
+      const raw = await consultar(`<ArrivalDate From="${esc(desde)}" To="${esc(hasta)}" />`, true);
+      out.listado = parsear(raw);
+      out.crudo = raw.slice(0, 3000);
+    }
+    if (numero || nombre) out.busqueda = await buscarReservaCon({ numero, nombre });
+    return out;
+  } catch (e) {
+    return { error: String(e.message || e) };
+  } finally {
+    cfg = anterior;
+  }
 }

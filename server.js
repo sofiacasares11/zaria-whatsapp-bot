@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { sendText, markAsRead, downloadMedia } from './whatsapp.js';
 import { aiEnabled, aiReply, agregarAprendido, agregarTurnoBot } from './ai.js';
 import { enviarSmsAdmin, esAdmin, esDeTwilio } from './sms.js';
+import { probarSandbox } from './minihotel.js';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -23,6 +24,12 @@ const ultimos4 = (n) => String(n).slice(-4);
 
 // Página simple para comprobar que el servidor está vivo.
 app.get('/', (_req, res) => res.send('Bot de WhatsApp de Zaria Rentals funcionando ✅'));
+
+// Prueba temporal contra el sandbox público de Minihotel (datos de prueba, no reales).
+app.get('/prueba-minihotel', async (req, res) => {
+  const { desde, hasta, numero, nombre } = req.query;
+  res.json(await probarSandbox({ desde, hasta, numero, nombre }));
+});
 
 // 1) Verificación del webhook: Meta llama a esta URL una sola vez cuando lo configurás.
 app.get('/webhook', (req, res) => {
