@@ -2,7 +2,7 @@
 import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
-import { sendText, markAsRead, downloadMedia } from './whatsapp.js';
+import { sendText, markAsRead, downloadMedia, typing } from './whatsapp.js';
 import { aiEnabled, aiReply, agregarAprendido, agregarTurnoBot, titularDe } from './ai.js';
 import { analizarDocumento } from './documentos.js';
 import { enviarSmsAdmin, esAdmin, esDeTwilio, telegramEnabled, telegramSecreto, configurarWebhookTelegram, registrarAdminTelegram, chatAdminTelegram, enviarTelegram } from './sms.js';
@@ -70,6 +70,10 @@ function isFromMeta(req) {
 
 // Para no procesar dos veces el mismo mensaje (Meta a veces reintenta).
 const processed = new Set();
+const ultimoMensaje = new Map(); // teléfono -> id del último mensaje recibido (para "escribiendo...")
+const escribiendo = (from) => (ultimoMensaje.get(from) ? typing(ultimoMensaje.get(from)).catch(() => {}) : null);
+// Pausa como de persona escribiendo: más larga cuanto más largo el mensaje (entre 1,5 y 6 s).
+const pausaEscritura = (texto) => pausa(Math.min(6000, 1500 + String(texto).length * 12));
 
 // 2) Mensajes entrantes y estados (enviado, entregado, leído).
 app.post('/webhook', async (req, res) => {
@@ -97,6 +101,7 @@ app.post('/webhook', async (req, res) => {
 
           const from = msg.from; // teléfono del huésped, ej: 5491112345678
           const name = value.contacts?.[0]?.profile?.name || '';
+          ultimoMensaje.set(from, msg.id);
           await markAsRead(msg.id).catch(() => {});
           await handleMessage({ from, name, msg });
         }
@@ -147,9 +152,10 @@ function enCola(from, tarea) {
 
 async function responderIA(from, name, contenido) {
   try {
+    await escribiendo(from);
     const { mensajes, acciones } = await aiReply(from, contenido);
     for (let i = 0; i < mensajes.length; i++) {
-      if (i > 0) await pausa(1500);
+      if (i > 0) { await escribiendo(from); await pausaEscritura(mensajes[i]); }
       await sendText(from, mensajes[i]);
     }
     await procesarAcciones(from, name, acciones);

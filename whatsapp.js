@@ -122,6 +122,17 @@ export function markAsRead(messageId) {
   });
 }
 
+// Muestra "escribiendo..." al huésped (dura hasta que mandamos la respuesta o 25 s). Si Meta no lo acepta, solo marca leído.
+export async function typing(messageId) {
+  try {
+    return await callApi(`${PHONE_NUMBER_ID}/messages`, {
+      messaging_product: 'whatsapp', status: 'read', message_id: messageId, typing_indicator: { type: 'text' },
+    });
+  } catch {
+    return markAsRead(messageId).catch(() => {});
+  }
+}
+
 // Descarga una imagen o documento que mandó el huésped (por ejemplo, un comprobante).
 // Devuelve { buffer, mimeType }.
 export async function downloadMedia(mediaId) {

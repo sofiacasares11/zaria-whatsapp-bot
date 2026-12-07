@@ -195,6 +195,8 @@ export async function aiReply(from, contenido) {
   // Separa en mensajes: líneas que son solo "---" o un comando [[nombre]].
   const mensajes = [];
   const acciones = [];
+  // ¿Ya saludamos antes en esta charla? (para no arrancar una plantilla con otro "¡Hola!")
+  let yaSaludo = hist.slice(0, -1).some((m) => m.role === 'assistant');
   let actual = [];
   const cerrar = () => { const t = actual.join('\n').trim(); if (t) mensajes.push(t); actual = []; };
   for (const linea of reply.split('\n')) {
@@ -205,7 +207,10 @@ export async function aiReply(from, contenido) {
     if (linea.trim() === '---') { cerrar(); continue; }
     if (cmd) {
       cerrar();
-      if (comandos[cmd[1]]) mensajes.push(comandos[cmd[1]]);
+      if (comandos[cmd[1]]) {
+        if (mensajes.some((m) => /\bhola\b/i.test(m))) yaSaludo = true;
+        mensajes.push(yaSaludo ? comandos[cmd[1]].replace(/^¡?hola[^!\n]*!\s*/i, '') : comandos[cmd[1]]);
+      }
       else console.warn(`Comando desconocido: ${cmd[1]}`);
       continue;
     }
